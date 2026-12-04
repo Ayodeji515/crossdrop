@@ -11,6 +11,7 @@ type IncomingFile = { name: string; type: string; size: number; blob: Blob };
 type SignalKind = "join" | "offer" | "answer" | "ice";
 type IncomingAssembly = { name: string; type: string; size: number; chunks: BlobPart[]; received: number };
 type ApprovedManifest = { id: string; files: { name: string; size: number; type: string }[]; nextIndex: number };
+type HistoryItem = { id: string; direction: "sent" | "received"; files: string[]; total: number; at: number };
 
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   const common = { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true as const };
@@ -75,9 +76,30 @@ export function HomeDashboard() {
   const [incoming, setIncoming] = useState<{ id: string; files: { name: string; size: number; type: string }[]; total: number } | null>(null);
   const [transfer, setTransfer] = useState<{ id: string; direction: "sending" | "receiving"; state: "sending" | "complete" | "cancelled"; total: number; done: number } | null>(null);
   const [received, setReceived] = useState<IncomingFile[]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
   const transferRef = useRef(transfer);
   const sendSelectedRef = useRef<(id: string) => Promise<void>>(async () => undefined);
   const channelMessageRef = useRef<(event: MessageEvent) => void>(() => undefined);
+  const outgoingHistoryRef = useRef(new Map<string, { files: string[]; total: number }>());
+
+  useEffect(() => {
+    let storedHistory: HistoryItem[] = [];
+    try {
+      const stored = localStorage.getItem("crossdrop-transfer-history");
+      if (stored) storedHistory = JSON.parse(stored) as HistoryItem[];
+    } catch { /* Ignore unavailable or invalid local history. */ }
+    const timer = window.setTimeout(() => setHistory(storedHistory), 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const recordHistory = useCallback((item: HistoryItem) => {
+    setHistory((current) => {
+      if (current.some((entry) => entry.id === item.id)) return current;
+      const next = [item, ...current].slice(0, 40);
+      try { localStorage.setItem("crossdrop-transfer-history", JSON.stringify(next)); } catch { /* History is optional when storage is full or disabled. */ }
+      return next;
+    });
+  }, []);
 
   const postSignal = useCallback(async (kind: SignalKind, payload: unknown) => {
     const response = await fetch(`/api/sessions/${sessionRef.current}/events`, {
@@ -193,6 +215,7 @@ export function HomeDashboard() {
       sendingRef.current = false;
       approvedManifestRef.current = null;
       channel?.send(JSON.stringify({ type: "transfer-received", id: message.id }));
+      if (manifest) recordHistory({ id: manifest.id, direction: "received", files: manifest.files.map((file) => file.name), total: manifest.files.reduce((sum, file) => sum + file.size, 0), at: Date.now() });
       setTransfer((value) => value && value.id === message.id ? { ...value, state: "complete", done: value.total } : value);
       return;
     }
@@ -207,9 +230,14 @@ export function HomeDashboard() {
       return;
     }
     if (message.type === "transfer-received") {
+      if (typeof message.id === "string") {
+        const sent = outgoingHistoryRef.current.get(message.id);
+        if (sent) recordHistory({ id: message.id, direction: "sent", ...sent, at: Date.now() });
+        outgoingHistoryRef.current.delete(message.id);
+      }
       setTransfer((value) => value ? { ...value, state: "complete", done: value.total } : value);
     }
-  }, []);
+  }, [recordHistory]);
 
   const setupPeer = useCallback((host: boolean) => {
     if (peerRef.current) return peerRef.current;
@@ -262,7 +290,6 @@ export function HomeDashboard() {
         sendMessage({ type: "file-end" });
       }
       sendMessage({ type: "transfer-complete", id: transferId });
-      setTransfer({ id: transferId, direction: "sending", state: "complete", total, done: total });
       sendingRef.current = false;
     } catch (cause) {
       sendingRef.current = false;
@@ -291,7 +318,7 @@ export function HomeDashboard() {
         for (const signal of body.events as { id: number; kind: SignalKind; payload: unknown }[]) {
           cursorRef.current = Math.max(cursorRef.current, signal.id);
           if (signal.kind === "join" && host) {
-            setConnection("connecting"); setConnectionText("A device joined. Establishing secure connection…");
+            setConnection("connecting"); setConnectionText("A device joined. Establishing secure connectionâ€¦");
             const peer = setupPeer(true);
             const offer = await peer.createOffer();
             await peer.setLocalDescription(offer);
@@ -329,12 +356,12 @@ export function HomeDashboard() {
     const input = rawInvite.trim();
     let id = input;
     try { if (input.startsWith("http")) id = new URL(input).searchParams.get("join") ?? ""; } catch { /* handled below */ }
-    if (!/^[\da-f]{8}-[\da-f-]{27}$/i.test(id)) { setError("That invite link or code doesn’t look valid."); return; }
+    if (!/^[\da-f]{8}-[\da-f-]{27}$/i.test(id)) { setError("That invite link or code doesnâ€™t look valid."); return; }
     const participant = makeId();
     participantRef.current = participant;
     ownerRef.current = false;
     sessionRef.current = id;
-    setSessionId(id); setConnection("connecting"); setConnectionText("Joining the other device…");
+    setSessionId(id); setConnection("connecting"); setConnectionText("Joining the other deviceâ€¦");
     try {
       const turnResponse = await fetch("/api/turn-credentials", { cache: "no-store" });
       const turn = await turnResponse.json().catch(() => null) as { iceServers?: RTCIceServer[] } | null;
@@ -369,7 +396,7 @@ export function HomeDashboard() {
       sessionRef.current = body.id; setSessionId(body.id); setInviteUrl(invite);
       setLocalHostInvite(url.hostname === "localhost" || url.hostname === "127.0.0.1");
       setQrCode(await QRCode.toDataURL(invite, { margin: 1, width: 196, color: { dark: "#173b2d", light: "#ffffff" } }));
-      setConnection("waiting"); setConnectionText("Waiting for the other device to join…");
+      setConnection("waiting"); setConnectionText("Waiting for the other device to joinâ€¦");
       startPolling(body.id, participant, true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not create an invite.");
@@ -403,6 +430,7 @@ export function HomeDashboard() {
     const id = makeId();
     const total = files.reduce((sum, item) => sum + item.file.size, 0);
     try {
+      outgoingHistoryRef.current.set(id, { files: files.map(({ file }) => file.name), total });
       setTransfer({ id, direction: "sending", state: "sending", total, done: 0 });
       sendMessage({ type: "file-offer", id, files: files.map(({ file }) => ({ name: file.name, size: file.size, type: file.type || "application/octet-stream" })) });
       setError("");
@@ -434,20 +462,20 @@ export function HomeDashboard() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a href="#main" className="brand" aria-label="CrossDrop home"><span className="brand-mark"><Icon name="send" size={19} /></span><span>crossdrop<span className="brand-period">.</span></span></a>
+        <a href="#main" className="brand" aria-label="CrossDrop home"><span className="brand-mark"><Image src="/crossdrop-mark.svg" alt="" width={31} height={31} /></span><span>CrossDrop<span className="brand-period">.</span></span></a>
         <div className="sidebar-label">WORKSPACE</div>
-        <nav className="side-nav" aria-label="Main navigation"><a className="nav-link active" href="#send"><Icon name="send" /><span>Send files</span></a><span className="nav-link muted-link"><Icon name="devices" /><span>My devices</span><span className="nav-soon">Soon</span></span><span className="nav-link muted-link"><Icon name="history" /><span>History</span><span className="nav-soon">Soon</span></span></nav>
+        <nav className="side-nav" aria-label="Main navigation"><a className="nav-link active" href="#send"><Icon name="send" /><span>Send files</span></a><a className="nav-link" href="#devices"><Icon name="devices" /><span>Pair devices</span></a><a className="nav-link" href="#history"><Icon name="history" /><span>Transfer history</span></a></nav>
         <div className="sidebar-bottom"><div className="privacy-card"><span className="privacy-icon"><Icon name="shield" size={17} /></span><div><strong>Your files stay yours</strong><p>File contents travel directly between connected devices.</p></div></div><div className="profile-row"><span className="avatar">G</span><div className="profile-copy"><strong>Guest session</strong><span>{connection === "connected" ? "Device connected" : "No account needed"}</span></div><span className={`online-dot${connection === "connected" ? " is-online" : ""}`} /></div></div>
       </aside>
 
       <main className="main-content" id="main">
-        <header className="topbar"><div className="mobile-brand"><span className="brand-mark"><Icon name="send" size={17} /></span>crossdrop<span className="brand-period">.</span></div><div className="breadcrumb"><span>Workspace</span><span className="crumb-slash">/</span><strong>Send files</strong></div><span className="help-link">Private, direct transfers <Icon name="shield" size={15} /></span></header>
+        <header className="topbar"><div className="mobile-brand"><span className="brand-mark"><Image src="/crossdrop-mark.svg" alt="" width={25} height={25} /></span>CrossDrop<span className="brand-period">.</span></div><div className="breadcrumb"><span>Workspace</span><span className="crumb-slash">/</span><strong>Send files</strong></div><span className="help-link">Private, direct transfers <Icon name="shield" size={15} /></span></header>
 
         <div className="content-wrap" id="send">
-          <div className="intro-row"><div><div className="eyebrow"><span className="eyebrow-dot" /> SIMPLE, PRIVATE FILE SHARING</div><h1>Move files.<br className="mobile-break" /> <span>Not through hoops.</span></h1><p className="intro-copy">Send anything to your other devices, in a few clicks.</p></div><div className={`connection-pill state-${connection}`}><span className="status-dot" />{connection === "connected" ? "Device connected" : connection === "waiting" ? "Waiting for device" : connection === "connecting" ? "Connecting…" : connection === "failed" ? "Connection issue" : "Not connected"}</div></div>
+          <div className="intro-row" id="devices"><div><div className="eyebrow"><span className="eyebrow-dot" /> PRIVATE FILE TRANSFER</div><h1>Files, where<br className="mobile-break" /> <span>you need them.</span></h1><p className="intro-copy">Move files between your devices with a direct, encrypted connection.</p></div><div className={`connection-pill state-${connection}`}><span className="status-dot" />{connection === "connected" ? "Device connected" : connection === "waiting" ? "Waiting for device" : connection === "connecting" ? "Connectingâ€¦" : connection === "failed" ? "Connection issue" : "Ready to connect"}</div></div>
 
           <section className="transfer-card" aria-labelledby="transfer-title">
-            <div className="card-heading"><div><span className="step-label">STEP 01 <span>·</span> CONNECT DEVICES</span><h2 id="transfer-title">Pair with your other device</h2></div>{sessionId && <button type="button" className="clear-button" onClick={() => { if (ownerRef.current) void fetch(`/api/sessions/${sessionRef.current}?participant=${encodeURIComponent(participantRef.current)}`, { method: "DELETE" }); finishPeer(); setSessionId(""); setInviteUrl(""); setQrCode(""); setConnection("idle"); setConnectionText(""); setTransfer(null); setIncoming(null); setError(""); if (window.location.search) history.replaceState(null, "", window.location.pathname); }}>End session</button>}</div>
+            <div className="card-heading"><div><span className="step-label">STEP 01 <span>Â·</span> CONNECT DEVICES</span><h2 id="transfer-title">Pair with your other device</h2></div>{sessionId && <button type="button" className="clear-button" onClick={() => { if (ownerRef.current) void fetch(`/api/sessions/${sessionRef.current}?participant=${encodeURIComponent(participantRef.current)}`, { method: "DELETE" }); finishPeer(); setSessionId(""); setInviteUrl(""); setQrCode(""); setConnection("idle"); setConnectionText(""); setTransfer(null); setIncoming(null); setError(""); if (window.location.search) window.history.replaceState(null, "", window.location.pathname); }}>End session</button>}</div>
 
             {!sessionId && connection !== "connecting" && (
               <div className="pair-actions"><div className="pair-option"><span className="pair-icon"><Icon name="devices" size={20} /></span><div><strong>Start a new connection</strong><span>Show a QR code for your other device to scan.</span></div><button className="primary-button" type="button" onClick={() => void createInvite()}>Create invite <Icon name="arrow" size={16} /></button></div><div className="pair-divider"><span>OR JOIN AN INVITE</span></div><form className="join-form" onSubmit={(event) => { event.preventDefault(); void connectToInvite(joinInput); }}><span className="join-icon"><Icon name="link" size={17} /></span><input value={joinInput} onChange={(event) => setJoinInput(event.target.value)} placeholder="Paste an invite link or code" aria-label="Invite link or code"/><button type="submit" className="secondary-button" disabled={!joinInput.trim()}>Join device</button></form></div>
@@ -456,7 +484,7 @@ export function HomeDashboard() {
             {sessionId && connection !== "connected" && (
               <div className="invite-panel">
                 {qrCode && <div className="qr-wrap"><Image src={qrCode} alt="QR code to pair another device" width={164} height={164} unoptimized/><span>Scan with your other device</span></div>}
-                <div className="invite-copy"><div className="invite-state"><span className="pulse-dot" />{connectionText || "Waiting for the other device to join…"}</div><h3>{qrCode ? "Your invite is ready" : "Joining the other device"}</h3><p>{qrCode ? "Open your phone camera and scan this code, or share the invite link." : "This tab will connect once the invite is confirmed."}</p>{inviteUrl && <div className="invite-link-row"><span>{inviteUrl}</span><button className="secondary-button" type="button" onClick={() => void copyInvite()}><Icon name="copy" size={15}/>{copyLabel}</button></div>}{localHostInvite && <span className="local-address-note">For another device, open CrossDrop using your computer&apos;s local network address instead of localhost, then create a new invite.</span>}<span className="expiry-note">This invite is temporary and expires in 10 minutes.</span></div>
+                <div className="invite-copy"><div className="invite-state"><span className="pulse-dot" />{connectionText || "Waiting for the other device to joinâ€¦"}</div><h3>{qrCode ? "Your invite is ready" : "Joining the other device"}</h3><p>{qrCode ? "Open your phone camera and scan this code, or share the invite link." : "This tab will connect once the invite is confirmed."}</p>{inviteUrl && <div className="invite-link-row"><span>{inviteUrl}</span><button className="secondary-button" type="button" onClick={() => void copyInvite()}><Icon name="copy" size={15}/>{copyLabel}</button></div>}{localHostInvite && <span className="local-address-note">For another device, open CrossDrop using your computer&apos;s local network address instead of localhost, then create a new invite.</span>}<span className="expiry-note">This invite is temporary and expires in 10 minutes.</span></div>
               </div>
             )}
 
@@ -464,23 +492,24 @@ export function HomeDashboard() {
             {error && <div className="error-banner" role="alert">{error}<button type="button" aria-label="Dismiss error" onClick={() => setError("")}><Icon name="close" size={15}/></button></div>}
 
             {connection === "connected" && <>
-              <div className="card-heading file-heading"><div><span className="step-label">STEP 02 <span>·</span> CHOOSE FILES</span><h2>What would you like to send?</h2></div>{files.length > 0 && <button type="button" className="clear-button" onClick={() => setFiles([])}>Clear all</button>}</div>
+              <div className="card-heading file-heading"><div><span className="step-label">STEP 02 <span>Â·</span> CHOOSE FILES</span><h2>What would you like to send?</h2></div>{files.length > 0 && <button type="button" className="clear-button" onClick={() => setFiles([])}>Clear all</button>}</div>
               <div className={`drop-zone${dragging ? " dragging" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); addFiles(event.dataTransfer.files); }}>
                 <input ref={inputRef} className="visually-hidden" type="file" multiple onChange={(event) => { if (event.target.files) addFiles(event.target.files); event.target.value = ""; }} aria-label="Choose files to send"/><div className="upload-icon"><Icon name="plus" size={21}/></div><div className="drop-copy"><strong>Drop your files here</strong><span>or <button className="browse-button" type="button" onClick={() => inputRef.current?.click()}>browse files</button> from your device</span></div><div className="drop-meta"><span>Up to 50 files</span><span className="meta-divider"/><span>1 GB total per transfer</span></div>
               </div>
-              {files.length > 0 && <div className="file-section" aria-live="polite"><div className="file-section-heading"><span>Selected files <span className="file-count">{files.length}</span></span><span>{formatBytes(totalBytes)} total</span></div><ul className="file-list">{files.map(({ id, file }) => { const kind = fileIcon(file); return <li className="file-row" key={id}><span className={`file-icon ${kind}`}><Icon name={kind} size={18}/></span><span className="file-details"><strong title={file.name}>{file.name}</strong><span>{formatBytes(file.size)}{file.type ? ` · ${file.type}` : ""}</span></span><button className="remove-file" type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles((current) => current.filter((item) => item.id !== id))}><Icon name="close" size={17}/></button></li>; })}</ul>
-                <button type="button" className="primary-button send-button" disabled={!files.length || transfer?.state === "sending"} onClick={sendFiles}><Icon name="send" size={16}/>{transfer?.state === "sending" ? "Waiting for approval…" : "Send files"}<Icon name="arrow" size={16}/></button>
+              {files.length > 0 && <div className="file-section" aria-live="polite"><div className="file-section-heading"><span>Selected files <span className="file-count">{files.length}</span></span><span>{formatBytes(totalBytes)} total</span></div><ul className="file-list">{files.map(({ id, file }) => { const kind = fileIcon(file); return <li className="file-row" key={id}><span className={`file-icon ${kind}`}><Icon name={kind} size={18}/></span><span className="file-details"><strong title={file.name}>{file.name}</strong><span>{formatBytes(file.size)}{file.type ? ` Â· ${file.type}` : ""}</span></span><button className="remove-file" type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles((current) => current.filter((item) => item.id !== id))}><Icon name="close" size={17}/></button></li>; })}</ul>
+                <button type="button" className="primary-button send-button" disabled={!files.length || transfer?.state === "sending"} onClick={sendFiles}><Icon name="send" size={16}/>{transfer?.state === "sending" ? "Waiting for approvalâ€¦" : "Send files"}<Icon name="arrow" size={16}/></button>
               </div>}
-              {transfer && <div className="transfer-status"><div className="transfer-status-top"><span>{transfer.state === "complete" ? "Transfer complete" : transfer.state === "cancelled" ? "Transfer cancelled" : transfer.direction === "sending" ? "Waiting for approval or sending…" : "Receiving files…"}</span><span>{percentage}%</span></div><div className="progress-track"><div style={{ width: `${percentage}%` }}/></div><div className="transfer-status-bottom"><span>{formatBytes(transfer.done)} of {formatBytes(transfer.total)}</span>{transfer.state === "sending" && <button type="button" onClick={cancelTransfer}>Cancel transfer</button>}</div></div>}
-              {received.length > 0 && <div className="received-section"><div className="file-section-heading"><span>Received files</span><span>Choose a file to download</span></div><ul className="file-list">{received.map((file, index) => <li className="file-row" key={`${file.name}-${index}`}><span className="file-icon"><Icon name="file" size={18}/></span><span className="file-details"><strong>{file.name}</strong><span>{formatBytes(file.size)} · Received</span></span><button type="button" className="download-button" onClick={() => downloadFile(file)}>Download</button></li>)}</ul></div>}
+              {transfer && <div className="transfer-status"><div className="transfer-status-top"><span>{transfer.state === "complete" ? "Transfer complete" : transfer.state === "cancelled" ? "Transfer cancelled" : transfer.direction === "sending" ? "Waiting for approval or sendingâ€¦" : "Receiving filesâ€¦"}</span><span>{percentage}%</span></div><div className="progress-track"><div style={{ width: `${percentage}%` }}/></div><div className="transfer-status-bottom"><span>{formatBytes(transfer.done)} of {formatBytes(transfer.total)}</span>{transfer.state === "sending" && <button type="button" onClick={cancelTransfer}>Cancel transfer</button>}</div></div>}
+              {received.length > 0 && <div className="received-section"><div className="file-section-heading"><span>Received files</span><span>Choose a file to download</span></div><ul className="file-list">{received.map((file, index) => <li className="file-row" key={`${file.name}-${index}`}><span className="file-icon"><Icon name="file" size={18}/></span><span className="file-details"><strong>{file.name}</strong><span>{formatBytes(file.size)} Â· Received</span></span><button type="button" className="download-button" onClick={() => downloadFile(file)}>Download</button></li>)}</ul></div>}
             </>}
 
-            <div className="card-footer"><div className="privacy-note"><Icon name="shield" size={17}/><span>Peer-to-peer connection <i>·</i> Files are not stored on CrossDrop</span></div><span className="step-next">{connection === "connected" ? "READY" : "NEXT UP"}<span>{connection === "connected" ? "Choose files" : "Connect a device"}<Icon name="arrow" size={14}/></span></span></div>
+            <div className="card-footer"><div className="privacy-note"><Icon name="shield" size={17}/><span>Peer-to-peer connection <i>Â·</i> Files are not stored on CrossDrop</span></div><span className="step-next">{connection === "connected" ? "READY" : "NEXT UP"}<span>{connection === "connected" ? "Choose files" : "Connect a device"}<Icon name="arrow" size={14}/></span></span></div>
           </section>
 
-          {connection === "idle" && <section className="how-section" aria-labelledby="how-title"><div className="how-heading"><div><span className="step-label">A BETTER WAY TO SHARE</span><h2 id="how-title">Three steps. That&apos;s it.</h2></div><p>No cables, apps, or accounts to set up.</p></div><div className="steps-grid"><article className="step-card"><span className="step-number">01</span><div className="step-art"><span className="mini-window"><i/><i/><i/><b><Icon name="file" size={21}/></b></span></div><h3>Choose your files</h3><p>Pick photos, videos, or documents from your device.</p></article><article className="step-card"><span className="step-number">02</span><div className="step-art art-two"><span className="phone-shape"><i/><b/></span><span className="laptop-shape"><i/><b/></span><span className="art-link">↗</span></div><h3>Connect your devices</h3><p>Pair securely with a quick scan or a short code.</p></article><article className="step-card"><span className="step-number">03</span><div className="step-art"><span className="file-stack"><i/><i/><b><Icon name="arrow" size={18}/></b></span></div><h3>Approve and send</h3><p>Approve the transfer and watch it arrive in real time.</p></article></div></section>}
+          {connection === "idle" && <section className="how-section" aria-labelledby="how-title"><div className="how-heading"><div><span className="step-label">A BETTER WAY TO SHARE</span><h2 id="how-title">Three steps. That&apos;s it.</h2></div><p>No cables, apps, or accounts to set up.</p></div><div className="steps-grid"><article className="step-card"><span className="step-number">01</span><div className="step-art"><span className="mini-window"><i/><i/><i/><b><Icon name="file" size={21}/></b></span></div><h3>Choose your files</h3><p>Pick photos, videos, or documents from your device.</p></article><article className="step-card"><span className="step-number">02</span><div className="step-art art-two"><span className="phone-shape"><i/><b/></span><span className="laptop-shape"><i/><b/></span><span className="art-link">â†—</span></div><h3>Connect your devices</h3><p>Pair securely with a quick scan or a short code.</p></article><article className="step-card"><span className="step-number">03</span><div className="step-art"><span className="file-stack"><i/><i/><b><Icon name="arrow" size={18}/></b></span></div><h3>Approve and send</h3><p>Approve the transfer and watch it arrive in real time.</p></article></div></section>}
 
-          <footer className="page-footer"><span>Made for your devices, wherever they are.</span><span className="footer-lock"><Icon name="shield" size={14}/> Encrypted by your browser&apos;s WebRTC connection</span></footer>
+          <section className="history-section" id="history" aria-labelledby="history-title"><div className="history-heading"><div><span className="step-label">ON THIS DEVICE</span><h2 id="history-title">Recent transfers</h2></div>{history.length > 0 && <button type="button" className="clear-button" onClick={() => { setHistory([]); try { localStorage.removeItem("crossdrop-transfer-history"); } catch { /* Local history is optional. */ } }}>Clear history</button>}</div>{history.length === 0 ? <p className="history-empty">Completed transfers will appear here. This list stays on this device.</p> : <ul className="history-list">{history.map((item) => <li className="history-row" key={item.id}><span className="history-direction"><Icon name={item.direction === "sent" ? "send" : "arrow"} size={16}/></span><span className="file-details"><strong>{item.files.join(", ")}</strong><span>{item.direction === "sent" ? "Sent" : "Received"} Â· {formatBytes(item.total)} Â· {new Date(item.at).toLocaleString()}</span></span><span className="history-complete">Complete</span></li>)}</ul>}</section>
+          <footer className="page-footer"><span>Cross-device sharing, kept simple.</span><span className="footer-lock"><Icon name="shield" size={14}/> Direct, encrypted WebRTC connection</span></footer>
         </div>
       </main>
 
