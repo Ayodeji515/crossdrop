@@ -16,7 +16,7 @@ export function signalingError(cause: unknown) {
 }
 
 function config() {
-  const url = process.env.SUPABASE_URL;
+  const url = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.SUPABASE_SECRET_KEY ?? process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (url && key) return { url: url.replace(/\/$/, ""), key };
   if (process.env.VERCEL) throw new Error("Add SUPABASE_URL and SUPABASE_SECRET_KEY to the Vercel server environment.");
@@ -34,7 +34,11 @@ async function db<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
     cache: "no-store",
   });
-  if (!response.ok) throw new Error(`Supabase signaling request failed (${response.status}).`);
+  if (!response.ok) {
+    if (response.status === 401) throw new Error("Supabase rejected the key. Set SUPABASE_SECRET_KEY to an sb_secret_ key from the same project as the URL, then redeploy Vercel.");
+    if (response.status === 404) throw new Error("CrossDrop signaling tables were not found. Run the Supabase migration, then redeploy.");
+    throw new Error(`Supabase signaling request failed (${response.status}).`);
+  }
   const body = await response.text();
   return body ? JSON.parse(body) as T : null as T;
 }
