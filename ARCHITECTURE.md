@@ -1,210 +1,189 @@
-# CrossDrop Architecture Plan
+# CrossDrop Architecture
 
-## 1. Product and technical analysis
+**Status:** proposed infrastructure update; documentation only. No Cloudflare, Supabase, or application configuration has been changed.
 
-CrossDrop has two distinct planes:
+## 1. Recommendation
 
-- **Control plane:** short-lived pairing, peer discovery, WebRTC offer/answer/ICE exchange, approvals, and connection state. Supabase carries metadata only.
-- **Data plane:** file bytes travel directly between browsers over an encrypted WebRTC `RTCDataChannel`; a configured TURN service relays encrypted packets when direct connectivity fails.
+Use Cloudflare as the public edge and application platform, Supabase for short-lived session metadata and private Realtime Broadcast signaling, WebRTC DataChannels for file bytes, and Cloudflare Realtime TURN as the first relay option. Keep the existing account-free product experience: users do not register or create a persistent profile. Supabase Anonymous Auth may provide temporary backend identities for Realtime authorization; those identities are technical records, not user-facing accounts, and need abuse controls and cleanup.
 
-This keeps the application server out of the file path in the normal case and avoids storing file contents. WebRTC encrypts data in transit (DTLS/SRTP-derived channel security); it does not by itself protect against connecting to the wrong peer. Pairing and explicit peer confirmation remain essential.
+Keep each service to one clear job:
 
-The first release should focus on anonymous, temporary, two-device sessions. A persistent account system and cross-device device registry are separate product decisions; the initial device list can be local to a browser. Transfer history should store metadata only and remain local by default.
+- **Cloudflare DNS:** manage the product domain and app hostnames.
+- **Cloudflare Workers:** host the Next.js app and its server routes when the compatibility spike passes. Use those routes for session lifecycle, Turnstile verification where enabled, and short-lived TURN credential issuance. Do not create a second API Worker unless the app is hosted elsewhere.
+- **Cloudflare Turnstile:** add friction only to abuse-prone entry points or when risk controls require it.
+- **Supabase Postgres:** store expiring session and participant metadata.
+- **Supabase Realtime Broadcast:** deliver offer, answer, ICE, and session-control signals over private channels.
+- **WebRTC:** transfer file bytes directly between the two browsers whenever ICE can establish a direct path.
+- **Cloudflare Realtime TURN:** relay WebRTC packets only when ICE cannot use a direct path. TURN carries encrypted WebRTC packets; it does not upload files to Workers or Supabase.
+- **Durable Objects:** do not introduce initially. They overlap with Supabase Realtime for room coordination. Revisit only if a measured requirement justifies replacing Realtime signaling with a Cloudflare-owned WebSocket room service.
 
-## 2. Proposed system architecture
+Do not use Cloudflare Realtime SFU (formerly Cloudflare Calls SFU) for the initial one-to-one transfer path. An SFU forwards DataChannels through Cloudflare for every transfer, which defeats the direct-first requirement and adds an intermediary to the data path. It is a future option for multi-recipient sharing or server-coordinated real-time features if the product accepts the routing and security trade-offs.
 
-```text
-Mobile browser                         Desktop browser
-  UI / transfer controls                 UI / transfer controls
-  Pairing + QR scanner                   Pairing + QR display
-  WebRTC peer + data channel             WebRTC peer + data channel
-            \                                  /
-             \-- Supabase Realtime signaling -/
-                        |
-        Supabase Postgres: short-lived session metadata
+## 2. System topology
 
-File bytes: browser A ===== encrypted WebRTC ===== browser B
-                    \-- TURN relay if needed --/
+```mermaid
+flowchart LR
+  A[Phone browser] <-->|SDP / ICE only| S[Supabase Realtime private Broadcast]
+  B[Desktop browser] <-->|SDP / ICE only| S
+  A <-->|Direct encrypted WebRTC DataChannel when possible| B
+  A -. TURN relay only if direct ICE fails .-> T[Cloudflare Realtime TURN]
+  T -. encrypted packets .-> B
+  A -->|HTTPS app + session APIs| W[CrossDrop Next.js Worker]
+  B -->|HTTPS app + session APIs| W
+  W -->|short-lived session metadata| D[(Supabase Postgres)]
+  W -->|TURN key secret stays server-side| C[Cloudflare TURN credential API]
+  A -->|public sitekey + one-time challenge token| TS[Turnstile]
+  TS -->|server-side verification| W
+  DNS[Cloudflare DNS] --> W
 ```
 
-### Application layers
+The Cloudflare reverse proxy/DNS path handles the website's HTTPS requests. It is not the WebRTC transport. Keep ICE policy at `all`: provide STUN and TURN candidates, let ICE select a working direct candidate where available, and use a relay candidate only if direct connectivity fails. Do not set `iceTransportPolicy: "relay"` in normal product sessions.
 
-1. **Presentation:** responsive App Router pages and reusable UI components. Keep browser APIs in small Client Components; use Server Components for static layout and shell content.
-2. **Application/use cases:** pair devices, accept/reject an incoming transfer, send/cancel/retry, and manage local device/history preferences. These coordinate domain services without depending on React.
-3. **Domain:** typed session, peer, transfer, state-transition, validation, and error models.
-4. **Infrastructure:** WebRTC adapter, Supabase signaling/repository adapters, QR encoding/scanning, local IndexedDB history, and browser capability adapters.
+## 3. Service responsibilities and boundaries
 
-Use dependency direction toward the domain: UI invokes use cases; adapters implement domain-facing ports. Keep file chunks in memory while transferring, and release buffers and object URLs when a transfer finishes or is cancelled.
-
-### Deployment components
-
-- Next.js 16 App Router on a platform that supports the selected runtime.
-- Supabase Auth only if/when accounts are introduced; Supabase Realtime and Postgres for signaling/session coordination.
-- STUN plus an operational TURN provider (for example, coturn or a managed equivalent). TURN credentials must be short-lived and issued by a trusted server endpoint; never ship a static TURN secret.
-- HTTPS in production. Browser camera, motion, and WebRTC features require secure contexts, with localhost generally supported for development.
-
-## 3. Repository structure
-
-```text
-app/
-  layout.tsx
-  page.tsx
-  (transfer)/
-    send/page.tsx
-    receive/page.tsx
-    session/[sessionId]/page.tsx
-  api/
-    sessions/route.ts              # create/join/expire session operations if server-mediated
-    turn-credentials/route.ts       # short-lived TURN credentials
-components/
-  ui/                              # shadcn/ui primitives
-  pairing/                         # QR display/scanner, code entry
-  transfer/                        # file picker, approval, progress, actions
-  devices/                         # local device list/settings
-features/
-  pairing/
-    application/                   # pairing use cases
-    domain/                        # session and pairing types/rules
-    infrastructure/                # Supabase signaling adapter, QR adapter
-  transfer/
-    application/                   # send/receive/cancel/retry use cases
-    domain/                        # transfer states, chunk protocol, errors
-    infrastructure/                # WebRTC, chunking, persistence adapters
-  devices/                          # local device preferences and capabilities
-  history/                          # local metadata history
-lib/
-  supabase/                         # browser and server clients; no service key in browser
-  config/                           # validated public/server configuration
-  errors/                           # shared error mapping
-hooks/                              # focused React hooks over application services
-types/                              # shared boundary types only
-```
-
-This is a target structure, not a requirement to create every directory at once. Next.js routes stay under `app/`; domain and application code remains usable without importing React or Next.js. Follow installed Next.js 16 documentation for App Router conventions and server/client boundaries. Since this repo has `cacheComponents: true`, signaling and other request-specific handlers must remain request-time operations; never cache pairing secrets or live session state.
-
-## 4. Packages
-
-Current dependencies already include Next.js 16.5, React 19.3, TypeScript, and Tailwind CSS 4. Add packages only when their corresponding phase starts.
-
-| Package | Purpose | Decision / trade-off |
+| Component | Owns | Must not own |
 | --- | --- | --- |
-| `@supabase/supabase-js` | Supabase Realtime and database access | Use public anon/publishable client keys with strict RLS. Keep any privileged operations server-side. |
-| `@supabase/ssr` | Supabase clients integrated with Next.js cookies | Add if authenticated server-rendered routes are introduced; not needed for anonymous pairing alone. |
-| `qrcode` | Render QR codes | Small, mature encoder; type support is available. |
-| `@zxing/browser` | Camera-based QR scanning | Browser-focused scanner. Check mobile permissions and bundle size; offer manual code entry as fallback. |
-| `lucide-react` | Interface icons | Consistent lightweight icon set; optional. |
-| `class-variance-authority`, `clsx`, `tailwind-merge` | shadcn/ui component variants and class composition | Standard utilities for Tailwind-based reusable components. |
-| `radix-ui` primitives (or specific `@radix-ui/*` packages) | Accessible dialogs, menus, progress and other controls | Add only primitives used by the UI. shadcn/ui components are copied into the repo and remain editable. |
-| `zod` | Validate API payloads and runtime configuration | Useful at untrusted boundaries; avoid duplicating simple TypeScript-only internal types. |
-| `idb` | IndexedDB wrapper for local transfer metadata | Optional; native IndexedDB keeps dependencies low but is more verbose. Never persist file bytes by default. |
+| Cloudflare DNS and app hostname | Domain records, TLS routing for the website, DNSSEC operations | File bytes or WebRTC TURN traffic |
+| CrossDrop Worker / Next route handlers | Session create/join/close authorization, abuse checks, Supabase server calls, TURN credential minting | File upload/download endpoints or permanent file storage |
+| Turnstile | Bot-risk signal for protected actions | User identity, session authorization, or transfer approval |
+| Supabase Postgres | Expiring session and participant records; cleanup metadata | File contents; persistent history by default |
+| Supabase Realtime | Private signaling messages only (SDP, ICE, and small state events) | File chunks, file manifests larger than a strict cap, or media/data forwarding |
+| WebRTC DataChannel | Direct file transfer, approval protocol, progress/cancel/completion | Authentication by itself; the invitation and membership checks still authorize the peer |
+| TURN provider | Relay encrypted packets when direct ICE fails | Decrypt, scan, persist, or host files |
 
-Prefer native WebRTC and DeviceMotion APIs over a wrapper library so chunking, negotiation, and browser compatibility behavior remain explicit. Evaluate browser support before enabling shake-to-send; it must be opt-in and have a visible manual-send alternative. Package versions should be selected against this repo's installed Next.js/React versions when implementation begins.
+Workers and Next route handlers should use a small server-only data-access layer. The browser gets only public configuration, Supabase's publishable key, the Turnstile sitekey, temporary session capability material, and short-lived TURN credentials. It never receives Supabase secret/service-role credentials, a Cloudflare API token, or a TURN key secret.
 
-## 5. Database and data lifecycle
+## 4. Cloudflare DNS and domain
 
-### Initial schema (Supabase Postgres)
+- Put the public zone on Cloudflare authoritative DNS. DNS hosting and DNS queries are free on Free, Pro, and Business plans; the domain registration price remains TLD/registrar-dependent. The domain can remain at its existing registrar; only nameservers need to change to use Cloudflare DNS. [Cloudflare DNS FAQ](https://developers.cloudflare.com/dns/faq/)
+- Use one canonical app origin such as `app.example.com` (or the apex if preferred). Bind that hostname to the Cloudflare Worker deployment and use Cloudflare-managed TLS.
+- Keep TURN provider hostnames separate from the app hostname. A proxied orange-cloud HTTP record is not a general-purpose WebRTC/TURN relay. Use the TURN provider's documented ICE URLs; if self-hosting TURN on a custom name, configure it as DNS-only unless a specifically supported product is selected.
+- Enable DNSSEC after the registrar nameserver change is verified. Use least-privilege Cloudflare API tokens for automation, never a global API key.
 
-The initial schema is for unauthenticated, expiring sessions. Use UUID primary keys, UTC timestamps, indexes for lookup/expiry, and RLS on every exposed table. These are logical columns; implementation can add constraints and enums.
+## 5. Application hosting decision
 
-#### `transfer_sessions`
+### Preferred target: Cloudflare Workers running the Next.js app
 
-| Column | Type | Notes |
+Use a single Worker deployment for the app and its request-specific server APIs. This keeps the session API, Turnstile verification, and TURN credential route on the same origin, avoids CORS/token forwarding between separate apps, and lets static assets remain on Cloudflare's edge.
+
+Cloudflare currently recommends **vinext** for new Next.js-on-Workers projects. vinext reimplements the Next.js API surface on Vite and is in beta; Cloudflare requires a compatibility check before migration. This project currently uses Next.js 16.5 with `cacheComponents`, `partialPrefetching`, and Node crypto in server routes, so the decision gate is to run `vinext check` and exercise production behavior before choosing it. Keep the standard Next.js build as the working baseline while evaluating.
+
+**OpenNext** is the fallback adapter if vinext does not support a required feature or the compatibility test fails. Cloudflare documents App Router, Route Handlers, SSR, and Cache Components support in OpenNext, but now treats it as the path for existing apps and migration where vinext compatibility is insufficient. It has a more adapter-specific build/runtime configuration.
+
+### Cloudflare Pages
+
+Use Pages only if CrossDrop is reduced to a static export and all server APIs move to a separate Worker. The current product needs session authorization, Turnstile validation, and secret-backed TURN credentials, so Pages static hosting alone is not enough. Pages Functions are billed as Workers; splitting the app and APIs would add an origin boundary without reducing the required server work. Cloudflare's current Next.js guidance points full-stack Next.js apps to Workers and vinext. [Cloudflare Next.js guide](https://developers.cloudflare.com/workers/framework-guides/web-apps/nextjs/), [Pages Next.js guide](https://developers.cloudflare.com/pages/framework-guides/nextjs/)
+
+### Hosting comparison
+
+| Choice | Complexity | Cost shape | CrossDrop fit |
+| --- | --- | --- | --- |
+| Workers + vinext | Medium; beta compatibility gate and Vite-based reimplementation | Workers usage pricing; static assets are free | Preferred if the current app passes compatibility checks |
+| Workers + OpenNext | Medium-high; Next output adapter and Cloudflare runtime configuration | Same Workers pricing | Fallback when vinext compatibility is inadequate |
+| Pages static export + separate Worker API | Medium-high; two deployments and explicit API origin/CORS rules | Static asset requests free; Functions/API billed as Workers | Only if app becomes fully static |
+| Existing Node host + Cloudflare DNS/Turnstile/TURN | Lowest framework migration risk; adds a second hosting vendor | Existing host plus Cloudflare services | Safe fallback if Workers adapters block required Next behavior |
+
+## 6. Pairing, authorization, and signaling flow
+
+1. Each browser obtains an anonymous Supabase Auth identity only when needed. This has no signup form, email, password, or cross-device account. It does create an `auth.users` record, so enable Turnstile for anonymous sign-in if available in the Supabase Auth configuration, rate-limit sign-in, and schedule deletion of stale anonymous users. Supabase explicitly recommends CAPTCHA/Turnstile for anonymous sign-in abuse prevention. [Supabase anonymous sign-ins](https://supabase.com/docs/guides/auth/auth-anonymous)
+2. The creator requests a session through a same-origin Worker route. The route validates the Supabase access token, applies risk/rate checks, creates a short-lived session and owner participant, and returns a high-entropy invite capability. Store only a hash of the join capability in Postgres. Put the raw capability in the QR/deep link fragment (for example, `#join=<capability>`) so browsers do not send it in the HTTP request path or Referer header. The client exchanges it once, then removes it from browser history.
+3. The joiner presents the invitation and its anonymous Supabase JWT to a Worker route. The route checks expiry, one-join limit, capability hash, and rate limits, then records the second participant. It must not trust client-supplied participant IDs by themselves.
+4. Both clients join a **private** Realtime channel with a topic derived from the session ID. Supabase Realtime Authorization RLS checks that `auth.uid()` is an active participant for that session. Disable public channel access in production. Do not expose an unscoped policy that lets every `authenticated` user listen to every channel. [Supabase Realtime Authorization](https://supabase.com/docs/guides/realtime/authorization), [Realtime settings](https://supabase.com/docs/guides/realtime/settings)
+5. Clients exchange SDP offer/answer and trickled ICE via Realtime Broadcast. Use acknowledgements or a bounded fallback when setup messages must be confirmed; Supabase documents that Broadcast sending without `ack` does not confirm server receipt. Realtime is a transient signaling path, not an authoritative transfer log. Keep all messages small and versioned.
+6. When ICE connects, transfer bytes directly over the ordered/reliable DataChannel. The receiver sees a bounded file manifest, then explicitly approves or rejects before chunks are sent.
+7. Close the channel, peer connection, Realtime subscription, and session record on completion/cancel. Expire abandoned sessions and prune stale anonymous identities according to retention policy.
+
+Supabase recommends Broadcast over Postgres Changes for scalable Realtime notification. Prefer direct ephemeral Broadcast for offer/answer/ICE rather than writing every ICE candidate to a Postgres table. Persist only the minimum session/participant state needed for authorization, expiry, and cleanup. [Supabase Broadcast](https://supabase.com/docs/guides/realtime/broadcast), [Realtime database-change guidance](https://supabase.com/docs/guides/realtime/subscribing-to-database-changes)
+
+## 7. Data model and retention
+
+Keep Postgres limited to authorization and lifecycle metadata:
+
+### `transfer_sessions`
+
+`id uuid primary key`, `join_token_hash text`, `status text`, `created_at timestamptz`, `expires_at timestamptz`, and `closed_at timestamptz nullable`. Use a short invite/session TTL. Verify expiry in every Worker operation; cleanup is not authorization.
+
+### `session_participants`
+
+`id uuid primary key`, `session_id uuid references transfer_sessions on delete cascade`, `auth_user_id uuid references auth.users on delete cascade`, `role text`, `joined_at timestamptz`, and `last_seen_at timestamptz`. Enforce at most two participants and one guest per active session. RLS helpers should check both `auth.uid()` membership and active/unexpired session state.
+
+### Realtime messages
+
+Do not create a general-purpose persisted `signaling_messages` table for the normal Broadcast path. If a later reliability requirement needs short replay, choose a bounded, expiring database-broadcast design and account for its storage and message-metering behavior. Never store file bytes in Postgres, Realtime, Workers KV, Durable Objects, or object storage for this product.
+
+### Retention
+
+- Session and participant rows: delete at expiry/close, with a scheduled cleanup safety net.
+- Anonymous Auth users: Supabase does not automatically delete them; schedule cleanup for stale anonymous users while respecting the maximum intended session lifetime.
+- Transfer history: local metadata only, opt-in, clearable by the user; no server-side history by default.
+- Turnstile/Worker logs: no invite token, filename, SDP, ICE payload, or file data. Redact authorization headers and URL query values.
+
+## 8. TURN and WebRTC provider choice
+
+### Primary: Cloudflare Realtime TURN
+
+Use Cloudflare STUN (`stun.cloudflare.com`) and Realtime TURN ICE URLs. The Worker calls Cloudflare's `generate-ice-servers` endpoint using `TURN_KEY_ID` and `TURN_KEY_API_TOKEN` stored as Worker secrets, and returns only the generated short-lived ICE server credentials to the browser. The TURN key is never sent to the browser. [Cloudflare TURN credential generation](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+
+Cloudflare Realtime TURN works with standard WebRTC. If the browser selects this relay candidate, WebRTC DTLS continues to encrypt the peer transport; Cloudflare relays packets and sees connection metadata, not the file plaintext. Use short-lived credentials, per-session issuance limits, and provider usage alerts.
+
+### Alternatives
+
+| Provider | Data-path behavior | Published relay pricing checked 2026-12-05 | Complexity / trade-off |
+| --- | --- | --- | --- |
+| Cloudflare Realtime TURN | TURN fallback; direct P2P remains possible | $0.05 per real-time GB, with a shared 1,000 GB monthly free tier across Realtime TURN and SFU; Cloudflare STUN is free | Best fit with Workers/DNS; globally anycast; short-lived credentials use a Cloudflare TURN key |
+| Twilio Network Traversal | TURN fallback | STUN free; TURN $0.40/GB in US/Europe, $0.60/GB in listed Asia regions, $0.80/GB in Oceania/South America | Mature managed alternative and geographic pricing; higher listed relay rate than Cloudflare; regional pricing applies |
+| Self-hosted coturn | TURN fallback | No provider list price; VM, bandwidth/egress, monitoring, patching, and availability costs depend on the host | More operational work and capacity planning; consider only if provider control, region placement, or measured economics justify it |
+| Cloudflare Realtime SFU / Calls | Both peers connect to the SFU; SFU forwards DataChannels | $0.05 per real-time GB with the same shared 1,000 GB free tier as TURN | Managed fan-out and room routing, but all payloads take the SFU path; reserve for group sharing or server-mediated real-time features, not the default one-to-one file path |
+
+Cloudflare bills Realtime TURN for data sent from the Cloudflare edge to the TURN client, including TURN overhead, after a shared 1,000 GB tier. Twilio's published list varies by region. These are usage prices, not a complete monthly bill; confirm provider pricing and taxes before a launch decision. [Cloudflare Realtime TURN pricing/FAQ](https://developers.cloudflare.com/realtime/turn/faq/), [Twilio Network Traversal pricing](https://www.twilio.com/en-us/stun-turn/pricing), [Cloudflare Realtime SFU pricing](https://developers.cloudflare.com/realtime/sfu/pricing/)
+
+### ICE behavior
+
+- Gather STUN and TURN candidates. Allow ICE to choose direct first.
+- Use TURN only when the direct candidate pair fails or cannot be selected.
+- Test UDP and TCP/TLS TURN URLs because some mobile, school, workplace, and VPN networks block UDP.
+- Keep a provider-neutral `IceServerProvider` boundary so Cloudflare TURN can be replaced or supplemented without changing file-transfer logic.
+- Never silently fall back to an SFU for an ordinary transfer. Any SFU path is a separately disclosed product/security mode.
+
+## 9. Turnstile placement
+
+Turnstile is free on its Free plan for up to 20 widgets with unlimited challenges and hostname management for common use. Its sitekey is public; the secret stays in the Worker/Supabase server configuration. A token must be verified server-side using Siteverify and must not be treated as user identity or proof of session membership. [Turnstile plans](https://developers.cloudflare.com/turnstile/plans/), [Turnstile setup](https://developers.cloudflare.com/turnstile/get-started/)
+
+Use Turnstile to protect anonymous sign-in/session creation when abuse signals or product policy justify a challenge. Keep normal QR joining low-friction; first use short TTLs, two-participant limits, per-IP/per-session rate limits, and request caps, then challenge suspicious traffic or bursty sign-in/session creation. Do not challenge every ICE event, Realtime message, file chunk, or download.
+
+## 10. Durable Objects decision
+
+**Do not add Durable Objects while Supabase Realtime is the signaling transport.** A per-session Durable Object would provide room affinity, an authoritative in-memory room state machine, and a hibernatable WebSocket coordinator. Those are useful if CrossDrop later needs application-owned WebSocket signaling, strict ordering/acknowledgements, or room-level coordination that Supabase Broadcast cannot meet. They would duplicate Realtime's channel role today and create two sources of session state if not carefully split.
+
+If adopted later, make the boundary explicit: Supabase Postgres remains the durable session/authorization record; a Durable Object owns only transient live socket coordination; Supabase Realtime is removed from that signaling path. Use SQLite-backed Durable Objects and WebSocket Hibernation. On the Workers Free plan, current SQLite DO limits include 100,000 requests/day, 13,000 GB-s/day, 5 million row reads/day, and 100,000 row writes/day. Paid usage includes 1 million requests/month and 400,000 GB-s/month, then $0.15/million requests and $12.50/million GB-s; SQLite storage has 50 million row writes/month included, then $1/million, and 5 GB-month included, then $0.20/GB-month. The $5 Workers Paid account minimum is additional context for a deployment using paid Workers. [DO WebSockets](https://developers.cloudflare.com/durable-objects/best-practices/websockets/), [DO pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+## 11. Pricing and operating-cost comparison
+
+Published USD list prices checked **2026-12-05**; actual usage, taxes, region, overages, and plan terms can change.
+
+| Service | Entry cost / included usage | Cost notes |
 | --- | --- | --- |
-| `id` | `uuid` | Primary key, generated server-side |
-| `join_token_hash` | `text` | Hash of high-entropy secret; never store raw join token |
-| `status` | `text` | `waiting`, `connecting`, `connected`, `closed`, `expired` |
-| `created_at` | `timestamptz` | Default current time |
-| `expires_at` | `timestamptz` | Short expiry; enforce during reads/writes and cleanup |
-| `closed_at` | `timestamptz nullable` | Set when the session ends |
+| Cloudflare DNS | Free for DNS on Free/Pro/Business | DNS query volume is not charged on these plans; domain registration is separate and TLD-dependent |
+| Workers | Free: 100,000 requests/day and 10 ms CPU per invocation. Paid starts at $5/month, including 10M requests and 30M CPU-ms/month | Additional requests: $0.30/million; additional CPU: $0.02/million ms. Static asset requests are free. [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) |
+| Pages | Static asset requests free/unlimited | Pages Functions count against Workers pricing. Full-stack Next.js is better targeted at Workers than Pages static export. [Pages Functions pricing](https://developers.cloudflare.com/pages/functions/pricing/) |
+| Turnstile | Free plan | Up to 20 widgets, unlimited challenges; Enterprise is sales-priced. [Turnstile plans](https://developers.cloudflare.com/turnstile/plans/) |
+| Durable Objects (optional) | Free includes 100k requests/day, 13k GB-s/day, 5M row reads/day, and 100k row writes/day. Paid Worker account minimum: $5/month | Paid DO: 1M requests and 400k GB-s/month included, then $0.15/M requests and $12.50/M GB-s; SQLite storage/write quotas have separate rates. See [DO pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/) |
+| Supabase Realtime | Free plan: 2M messages/month, 200 peak connections, 256 KB max message | Pro: 5M messages and 500 peak connections included; $2.50/million extra messages and $10/1,000 extra peak connections. Count one broadcast as a send plus each recipient. [Realtime pricing](https://supabase.com/docs/guides/realtime/pricing/) |
+| Supabase project | Free for prototype; free projects pause after one week inactive | Pro starts at $25/month for production use; project/compute/egress and other usage may add cost. [Supabase plans](https://supabase.com/pricing) |
+| Cloudflare Realtime TURN or SFU | Shared first 1,000 GB/month free | $0.05/real-time GB after included tier. SFU and TURN use one shared quota/line item. |
+| Twilio TURN | STUN free | $0.40–$0.80/GB by listed relay region. |
 
-#### `session_participants`
+For two-device signaling, Realtime messages and Worker session API calls should be small compared with file size. Most transferred bytes should incur no TURN/SFU relay charge when direct P2P succeeds. TURN cost scales with relayed bytes; SFU cost scales with all bytes forwarded through the SFU. Set spending alerts, limits, and dashboards before public launch.
 
-| Column | Type | Notes |
-| --- | --- | --- |
-| `id` | `uuid` | Primary key |
-| `session_id` | `uuid` | FK to session, cascade delete |
-| `participant_token_hash` | `text` | Per-participant capability hash |
-| `role` | `text` | `initiator` or `joiner`; maximum two active participants |
-| `device_label` | `text nullable` | User-provided or generic label; no fingerprinting |
-| `joined_at` | `timestamptz` | Join time |
-| `last_seen_at` | `timestamptz` | Heartbeat for disconnect/cleanup |
+## 12. Current repository and migration notes
 
-Unique constraints should prevent duplicate active roles or participant tokens where practical. Do not use IP address, detailed user agent, or hardware traits as device identity.
+The current prototype has a single-process in-memory Next.js signaling store and an optional coturn-style HMAC credential route. Its invitation currently puts the session ID in a query parameter; the production design should move the bearer capability into a URL fragment and use a separately scoped join capability. The prototype is local/single-process only and is not the target production backend. The Cloudflare/Supabase migration replaces those adapters; it does not change the direct WebRTC transfer protocol or file approval behavior.
 
-#### `signaling_messages`
+The repo currently uses Next.js 16.5, `cacheComponents: true`, `partialPrefetching: true`, and Node crypto in server routes. The first infrastructure spike should determine whether vinext or OpenNext supports the features CrossDrop actually needs before adding Cloudflare configuration. No implementation begins until this revised architecture is approved.
 
-| Column | Type | Notes |
-| --- | --- | --- |
-| `id` | `bigint` or `uuid` | Primary key/order cursor |
-| `session_id` | `uuid` | FK to session, cascade delete |
-| `sender_participant_id` | `uuid` | FK to participant |
-| `kind` | `text` | `offer`, `answer`, `ice`, `ready`, `close` |
-| `payload` | `jsonb` | Bounded, validated SDP/ICE payload; never file contents |
-| `created_at` | `timestamptz` | Expiry/cleanup basis |
+## 13. Open decisions for approval
 
-Index by `(session_id, created_at)` and delete messages with the session. Apply message size and rate limits. If Supabase Realtime Broadcast can meet reliability needs, prefer ephemeral broadcast with a minimal database session record; persisted signal messages are a recovery option and must be short-lived.
-
-### Policies and retention
-
-- Enable RLS and deny broad anonymous table access. Use narrowly scoped RPCs or server-mediated operations that validate hashed capability tokens, session expiry, participant membership, and message type/size.
-- A QR code contains a high-entropy, short-lived join capability, not a database ID alone. Never put secrets in analytics, logs, or referrer-bearing third-party URLs.
-- Delete expired sessions, participants, and signaling records using a scheduled cleanup job. TTL is a cleanup mechanism, not authorization; every operation checks `expires_at` itself.
-- Do not create a server-side transfer-history table for the initial anonymous product. Store optional history metadata locally (IndexedDB), with clear controls to clear it. Keep filenames local; even metadata can be sensitive.
-- Never store file bytes or use Supabase Storage for transfers unless a later product decision explicitly requests cloud storage.
-
-## 6. WebRTC signaling and transfer flow
-
-1. **Create:** Device A requests a session. A trusted server operation generates a random session identifier and high-entropy join capability, stores only a hash of the capability, sets a short expiry, and returns a QR/deep link containing the capability.
-2. **Join:** Device B scans the QR or enters a short code. It presents the capability to join. The server validates the hash, expiry, and two-participant limit, then issues its own scoped participant capability.
-3. **Signal:** Both clients subscribe to session-scoped signaling. A creates an `RTCPeerConnection`, creates the ordered reliable data channel, creates an SDP offer, and publishes it. B sets the remote description, creates/publishes an answer, and A sets it. Both publish trickled ICE candidates. Buffer ICE candidates received before the remote description and apply them afterward. Include STUN and short-lived TURN credentials in `iceServers`.
-4. **Verify and connect:** Show the peer label on both devices and require confirmation before a transfer. QR possession proves access to the invitation, not the human identity of the peer. Display a short session confirmation phrase/code if the threat model requires an out-of-band comparison.
-5. **Offer files:** Sender sends a bounded JSON manifest (transfer ID, file count, names, MIME hints, sizes, chunk size, and digest strategy). Receiver displays the offer and must explicitly accept or reject before any file chunks are sent. Sanitize displayed filenames; treat MIME types and extensions as untrusted hints.
-6. **Transfer:** Split each file into bounded chunks (initial target 16–64 KiB, tune with measurements), with transfer/file IDs, sequence numbers, and final-chunk metadata. Set `binaryType = "arraybuffer"`. Limit `bufferedAmount`; pause sending above a high-water mark and resume on `bufferedamountlow`. Send one chunk at a time or a small bounded window, and update progress from acknowledged bytes.
-7. **Complete/cancel:** Validate order, declared size, and digest where feasible; assemble as Blob in memory and offer a browser download. Send explicit completion/cancel messages. On interruption, retain only the minimum in-memory state needed for retry while the page stays open; a resumed transfer must renegotiate and verify file identity/chunk offsets. No server-side file persistence.
-8. **Cleanup:** Close data channel/peer connection, unsubscribe, revoke object URLs, clear buffers, and expire session records. Reconnect attempts have bounded retries, user-visible status, and a manual restart option.
-
-Use an explicit finite state machine (`idle → pairing → connecting → connected → awaiting-approval → transferring → completed`; with `rejected`, `cancelled`, `interrupted`, and `failed` exits). Make message schemas versioned so both peers can reject incompatible transfer protocols cleanly.
-
-## 7. Security and privacy risks
-
-| Risk | Mitigation |
-| --- | --- |
-| QR/code guessed or reused | High-entropy single-use capability, short expiry, server-side hash, rate limits, two-peer limit, rotate/close after join. |
-| Unauthorized signaling or session takeover | Validate participant capability on every operation; strict RLS/server-side authorization; bind sender to session; never trust client-supplied participant IDs. |
-| Wrong peer / social engineering | Show peer label and session confirmation; require user action to start every receive; explain that QR scanning alone is not identity verification. |
-| File content exposure in transit | WebRTC DTLS-encrypted data channel; authenticated signaling; HTTPS; TURN only with short-lived credentials. For stronger protection against a compromised signaling service, add a separately designed end-to-end key verification protocol before claiming protection beyond WebRTC's transport security. |
-| Malicious files, misleading filenames/MIME | Require approval; show name/size/type; render no received HTML/SVG as active content; sanitize filename/path separators; enforce practical per-file and total-size limits; download as attachment. Browser downloads still rely on the user's operating-system protections. |
-| Denial of service via oversized SDP, ICE, manifests, or chunk floods | Schema validation, payload caps, rate limits, bounded queues, file-count/size limits, timeouts, and per-session quotas. |
-| Secrets leaked to browser or logs | Keep service-role and TURN signing secrets server-only; browser gets only public Supabase config and short-lived scoped credentials. Redact tokens and SDP/candidate payloads from logs. |
-| Persistent metadata leakage | Local-only history by default, no filenames in telemetry, clear-history control, short server retention, minimal labels, privacy-conscious error logging. |
-| Browser permission/privacy surprises | Ask for camera only when scanning; explain and require explicit motion permission/activation; shake-to-send begins an outgoing offer only and can never accept an incoming transfer. |
-| XSS / unsafe DOM / cross-site request abuse | React text rendering, avoid raw HTML, strict input validation, secure cookies if auth is added, CSP and security headers, origin checks for state-changing server endpoints. |
-| Network loss or tab closure | State machine, timeouts, user-directed retry, progress/ack protocol, no false completion; explicitly explain that in-memory transfers cannot resume after page data is gone. |
-
-## 8. Phased development roadmap
-
-1. **Foundation and UX:** confirm anonymous-first scope and file-size limits; define transfer protocol/state types; establish responsive screens, accessible primitives, and error copy. No signaling or transfer claims yet.
-2. **Pairing and signaling:** session lifecycle, QR display/scanning and manual fallback, Supabase RLS/policies, expiry/cleanup, peer labels, STUN/TURN setup, connection diagnostics.
-3. **Reliable transfer MVP:** explicit incoming approval, multi-file selection, manifest validation, chunking/backpressure, progress, cancellation, bounded retry, memory cleanup, and file downloads.
-4. **Hardening:** test direct and TURN paths, mobile/desktop browser matrix, interruption and malformed-message handling, large-file limits, privacy review, security headers, quotas, observability without file metadata.
-5. **Device preferences and history:** local device labels and local metadata history with clear controls; avoid accounts until cross-device persistence is validated as a user need.
-6. **Shake-to-send and polish:** opt-in motion permission, threshold calibration and debounce, foreground-only behavior, accessibility alternative, and final responsive/accessibility pass.
-7. **Optional accounts / future capabilities:** only after product approval, design authenticated device management and any server-side history separately with retention controls. Cloud file storage remains out of scope unless explicitly requested.
-
-Each phase should have acceptance criteria and tests across supported mobile and desktop browsers before being called complete. Shake-to-send must never bypass outgoing review or incoming approval.
-
-## 9. Key decisions and open constraints
-
-- **Anonymous-first:** minimizes signup friction and data collection; persistent device management across browsers would require accounts or a user-controlled pairing key later.
-- **P2P first with TURN fallback:** gives better privacy and avoids server file storage, while TURN improves connectivity at extra bandwidth/provider cost. Some networks may still block both paths.
-- **History on device:** avoids building a server record of sensitive activity; it is not synchronized and can disappear when browser storage is cleared.
-- **Approval before payload:** receiver sees a metadata manifest first and chooses. The protocol must cap manifest sizes to prevent abuse.
-- **Browser limitations:** camera, background tabs, memory, and DeviceMotion behavior vary by browser/OS. Large transfers may require conservative caps; true resumability across reloads needs a separately designed local-file persistence flow and user permission.
-
-## 10. Current implementation status
-
-The first functional prototype uses a short-lived, in-process Next.js signaling store because this repository has no Supabase project URL, keys, or policies configured. Session IDs are random UUID capabilities, signaling messages are size-limited, sessions expire after ten minutes, and the owner can close a session. This store works only when both clients reach the same running Node.js process; it is not safe for multi-instance or serverless deployment. Replace this adapter with Supabase Realtime plus server-validated session capabilities before deploying across multiple instances.
-
-The current browser flow supports QR invite creation, link joining, STUN-based WebRTC, user-approved file offers, up to 50 files / 1 GB per transfer, 64 KiB chunking, buffered-amount backpressure, progress, cancellation, and browser download of received files. It includes an optional coturn REST credential endpoint configured only through server-side `TURN_URLS` and `TURN_SHARED_SECRET`. If these variables are absent, only public STUN servers are used, so some networks will not connect. Retry means sending the selected files again over an active connection; reconnect-resume is not implemented.
-
-This implementation is an initial functional slice, not the production architecture's completion: Supabase RLS, TURN operations, signaling rate limits, authentication, cross-browser/device QA, and persistent local history still need dedicated implementation and review. See `README.md` for setup and current limits.
+1. Is an invisible, temporary Supabase anonymous Auth identity acceptable for Realtime RLS while keeping the product account-free for users?
+2. Approve Cloudflare Realtime TURN as the initial managed fallback, with Twilio or coturn as alternatives if testing/pricing requires them?
+3. Approve a vinext compatibility spike, retaining OpenNext as the fallback for unsupported Next.js behavior?
+4. Keep Durable Objects and Cloudflare Realtime SFU out of the first implementation unless measured requirements change?
