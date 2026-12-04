@@ -1,6 +1,6 @@
 # CrossDrop Architecture
 
-**Status:** proposed infrastructure update; documentation only. No Cloudflare, Supabase, or application configuration has been changed.
+**Status:** Cloudflare hosting is still proposed. The app now has an optional Supabase PostgREST signaling adapter for Vercel; local development retains the in-memory adapter. Supabase Realtime, Cloudflare hosting, and managed TURN are not configured yet.
 
 ## 1. Recommendation
 
@@ -177,9 +177,9 @@ For two-device signaling, Realtime messages and Worker session API calls should 
 
 ## 12. Current repository and migration notes
 
-The current prototype has a single-process in-memory Next.js signaling store and an optional coturn-style HMAC credential route. Its invitation currently puts the session ID in a query parameter; the production design should move the bearer capability into a URL fragment and use a separately scoped join capability. The prototype is local/single-process only and is not the target production backend. The Cloudflare/Supabase migration replaces those adapters; it does not change the direct WebRTC transfer protocol or file approval behavior.
+The prototype uses in-memory signaling locally and can use a Supabase PostgREST adapter when `SUPABASE_URL` and the server-only `SUPABASE_SECRET_KEY` (or legacy `SUPABASE_SERVICE_ROLE_KEY`) are configured. The current adapter stores bounded signaling payloads in an expiring table and polls PostgREST; move SDP/ICE delivery to private Supabase Realtime Broadcast as the next scale and security step. The schema migration is in `supabase/migrations/`. The optional coturn-style HMAC route remains the only TURN credential provider. Invitations still put the session ID in a query parameter; the production design should move the bearer capability into a URL fragment and use a separately scoped join capability. This is a functional Vercel signaling path, not the final production security design.
 
-The repo currently uses Next.js 16.5, `cacheComponents: true`, `partialPrefetching: true`, and Node crypto in server routes. The first infrastructure spike should determine whether vinext or OpenNext supports the features CrossDrop actually needs before adding Cloudflare configuration. No implementation begins until this revised architecture is approved.
+The repo currently uses Next.js 16.5, `cacheComponents: true`, `partialPrefetching: true`, and Node crypto in server routes. The current Vercel path uses Node Route Handlers plus Supabase PostgREST. A later Cloudflare hosting spike should determine whether vinext or OpenNext supports the features CrossDrop actually needs before adding Cloudflare configuration.
 
 ## 13. Open decisions for approval
 

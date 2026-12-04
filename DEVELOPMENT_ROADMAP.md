@@ -1,6 +1,6 @@
 # CrossDrop Development Roadmap
 
-**Status:** proposed sequence for the Cloudflare/Supabase infrastructure update. This file records the plan only; no infrastructure or application changes have been made in this request.
+**Status:** Cloudflare infrastructure remains proposed. A Supabase PostgREST signaling adapter and SQL schema are implemented for Vercel; deployment still requires Supabase credentials and a migration. Cloudflare hosting and Realtime are not configured.
 
 ## Phase 0 — Approve architecture and privacy choices
 
@@ -30,7 +30,8 @@ Decide the four items listed in `ARCHITECTURE.md`: temporary Supabase Anonymous 
 
 ## Phase 3 — Session API, anonymous identity, and abuse controls
 
-- Replace the local in-memory session store with Supabase Postgres session and participant rows, TTL/close behavior, and cleanup.
+- Implemented prototype: use Supabase PostgREST session and signal tables on Vercel, with an in-memory adapter for local development. Apply the migration and configure server-only credentials.
+- Harden this adapter with atomic join RPCs, participant capability design, rate limits, replay controls, TTL cleanup jobs, and RLS/security review.
 - Implement short-lived anonymous Supabase Auth identity with no user registration UI; enable Turnstile/CAPTCHA for anonymous sign-in where configured.
 - Implement same-origin Worker APIs for session create/join/close. Validate Supabase JWT, invite capability, participant limit, expiry, content size, origin, and rate quotas on the server.
 - Keep invite capability in the URL fragment, hash it at rest, exchange it once, and remove it from browser history.

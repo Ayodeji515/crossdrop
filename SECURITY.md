@@ -1,6 +1,6 @@
 # CrossDrop Security Design
 
-**Status:** proposed controls for the Cloudflare/Supabase architecture. This is a design document, not a security certification. Application implementation and deployment changes are not part of this update.
+**Status:** design and prototype notes; this is not a security certification. The Vercel prototype can store signaling in Supabase using a server-only service-role key. Pairing capability hardening, rate limits, and Realtime RLS remain launch requirements.
 
 ## Security goals
 
@@ -15,7 +15,8 @@
 
 | Boundary | Information crossing it | Security meaning |
 | --- | --- | --- |
-| Browser ↔ CrossDrop Worker over HTTPS | Session create/join/close, auth token, Turnstile token, TURN credential request | Worker validates the caller, applies limits, and protects server secrets. It never accepts or streams files. |
+| Browser ↔ CrossDrop API over HTTPS | Session create/join/close, SDP/ICE signaling, TURN credential request | API keeps Supabase and TURN secrets server-side. It never accepts or streams files. Current participant IDs are client-generated and need stronger capability binding before public launch. |
+| Vercel API ↔ Supabase PostgREST | Short-lived session rows and SDP/ICE events | Uses `SUPABASE_SECRET_KEY` (or legacy `SUPABASE_SERVICE_ROLE_KEY`) only on the server. Tables deny direct `anon` and `authenticated` access; secret-key requests use the service role and bypass RLS. Signaling payloads are metadata, never file bytes. |
 | Browser ↔ Supabase Auth | Anonymous sign-in and short-lived access token | Temporary technical identity, not a signup/profile. Abuse can create Auth user rows, so sign-in needs rate control, CAPTCHA where configured, and stale-user cleanup. |
 | Browser ↔ Supabase Realtime | Private room offer/answer/ICE and small session events | RLS authorizes active room membership. Realtime sees signaling metadata, not the file payload. |
 | Browser ↔ browser over WebRTC | File manifest, approval messages, chunks, progress/cancel | DTLS encrypts the DataChannel transport. Pairing still needs capability checks and receiver approval. A compromised app origin can serve malicious code, so transport encryption does not protect against a compromised website. |
@@ -24,7 +25,7 @@
 
 ## Pairing and identity
 
-1. Generate invitation and participant capabilities with a cryptographically secure random generator (at least 128 bits of entropy). Store only hashes server-side.
+1. **Current prototype gap:** the invitation uses a session UUID in the URL and participant IDs are client-generated values sent to the API. Before public launch, use scoped, cryptographically random invite/participant capabilities, store hashes, and remove the invite token from the URL after joining.
 2. Make invitations short-lived, single-use for joining, limited to two participants, and invalid after close/expiry. Check expiry and participant membership in every Worker and database operation.
 3. Keep the raw invite capability in a URL fragment, not the query string or path. Fragments are not sent in the initial HTTP request or Referer header. Exchange it once, then remove it from browser history. Do not place it in analytics, logs, crash reports, or third-party referrers.
 4. Bind each anonymous Supabase Auth `auth.uid()` to one participant row. Realtime RLS must check the caller's `auth.uid()`, session membership, session expiry, and allowed Broadcast extension/topic. Disable public Realtime channels in production.
